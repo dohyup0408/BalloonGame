@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="풍선팡">
+<title>풍선팡</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#14213d;font-family:-apple-system,"Apple SD Gothic Neo",sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%}
+  #panel{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3vh;color:#fff;text-align:center;background:rgba(20,33,61,.82);padding:4vw}
+  #panel[hidden]{display:none}
+  h1{margin:0;font-size:9vw}
+  p{margin:0;font-size:2.6vw;line-height:1.5}
+  button{font:inherit;font-size:4vw;font-weight:800;border:0;border-radius:99px;padding:2vh 6vw;background:#ffca3a;color:#14213d}
+  button:disabled{opacity:.5}
+  #msg{color:#ffca3a;min-height:1.5em}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>🎈 풍선팡!</h1>
+  <p>몸 전체가 보이게 뒤로 가서<br>손, 발, 머리로 풍선을 터뜨려요<br>💣 폭탄은 건드리면 안 돼요!</p>
+  <button id="start" disabled>준비 중…</button>
+  <p id="msg"></p>
+</div>
+<script type="module">
+const VER = '0.10.14';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+
+const ROUND = 60;                       // 한 판 길이(초)
+const COLORS = ['#ff595e','#ffca3a','#8ac926','#4cc9f0','#b388ff','#ff8fab'];
+const PLAYER = ['#4cc9f0','#ff8fab'];   // 왼쪽, 오른쪽 아이
+const POINTS = [0,19,20,31,32];         // 코, 양손 끝, 양발 끝
+
+const canvas = document.getElementById('c'), g = canvas.getContext('2d');
+const panel = document.getElementById('panel'), btn = document.getElementById('start'), msg = document.getElementById('msg');
+const video = Object.assign(document.createElement('video'), {playsInline:true, muted:true});
+
+let W=0, H=0, dpr=1;
+function resize(){ dpr=Math.min(devicePixelRatio||1,2); W=innerWidth; H=innerHeight; canvas.width=W*dpr; canvas.height=H*dpr; }
+addEventListener('resize', resize); resize();
+
+let landmarker=null, people=[], balloons=[], bits=[], score=0, endsAt=0, state='idle', spawnAt=0, lastVideoTime=-1, lastFrame=performance.now(), boomUntil=0, handsUpSince=0, endedAt=0;
+let audio=null;
+
+function beep(freq, dur=.12, type='triangle', delay=0){
+  if(!audio) return;
+  const t=audio.currentTime+delay, o=audio.createOscillator(), v=audio.createGain();
+  o.type=type; o.frequency.setValueAtTime(freq,t); o.frequency.exponentialRampToValueAtTime(freq*1.6,t+dur);
+  v.gain.setValueAtTime(.25,t); v.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(v).connect(audio.destination); o.start(t); o.stop(t+dur);
+}
+
+async function load(){
+  try{
+    const vision = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await vision.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    const make = delegate => vision.PoseLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:MODEL, delegate}, runningMode:'VIDEO', numPoses:2 });
+    landmarker = await make('GPU').catch(()=>make('CPU'));
+    btn.disabled=false; btn.textContent='시작하기';
+  }catch(e){
+    btn.textContent='불러오기 실패';
+    msg.textContent='인터넷 연결을 확인하고 새로고침해 주세요.';
+    console.error(e);
+  }
+}
+
+async function startCamera(){
+  if(video.srcObject && video.srcObject.getTracks().every(t=>t.readyState==='live')){ await video.play(); return; }
+  video.srcObject = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}});
+  await video.play();
+}
+
+function newRound(){
+  balloons=[]; bits=[]; score=0; boomUntil=0; handsUpSince=0; state='play';
+  endsAt=performance.now()+ROUND*1000; spawnAt=0; panel.hidden=true;
+  [523,659,784].forEach((f,i)=>beep(f,.15,'triangle',i*.12));
+}
+
+btn.onclick = async ()=>{
+  audio ??= new (window.AudioContext||window.webkitAudioContext)();
+  audio.resume();
+  try{ await startCamera(); }
+  catch(e){ msg.textContent='카메라를 켤 수 없어요. 설정에서 카메라를 허용해 주세요.'; return; }
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  newRound();
+};
+
+// 영상은 화면 전체가 보이도록(contain) 거울처럼 그린다
+function videoRect(){
+  const vw=video.videoWidth||16, vh=video.videoHeight||9, s=Math.min(W/vw,H/vh);
+  return {x:(W-vw*s)/2, y:(H-vh*s)/2, w:vw*s, h:vh*s};
+}
+
+function detect(now){
+  if(!landmarker || video.readyState<2 || video.currentTime===lastVideoTime) return;
+  lastVideoTime=video.currentTime;
+  const res=landmarker.detectForVideo(video, now), r=videoRect();
+  people = res.landmarks.map(lm=>{
+    const at = i => ({x:r.x+(1-lm[i].x)*r.w, y:r.y+lm[i].y*r.h, ok:(lm[i].visibility??1)>.5});
+    return {all:lm.map((_,i)=>at(i)), mid:(at(11).x+at(12).x)/2};
+  }).sort((a,b)=>a.mid-b.mid);
+}
+
+function spawn(){
+  const r=videoRect(), size=Math.max(46, Math.min(W,H)*.085), bomb=Math.random()<.18 && balloons.filter(b=>b.bomb).length<2, gold=!bomb && Math.random()<.12;
+  balloons.push({x:r.x+size+Math.random()*Math.max(1,r.w-size*2), y:H+size, r:size, gold, bomb,
+    vy:H*(.14+Math.random()*.09), phase:Math.random()*7,
+    color: gold?'#ffd700':COLORS[Math.random()*COLORS.length|0]});
+}
+
+function pop(b){
+  b.dead=true;
+  if(b.bomb){ score=Math.max(0,score-3); boomUntil=performance.now()+900; burst(b,'#ff7b00'); beep(90,.35,'sawtooth'); return; }
+  score+=b.gold?3:1; burst(b,b.color);
+  beep(b.gold?880:300+Math.random()*300, b.gold?.3:.12);
+}
+
+function burst(b,color){
+  for(let i=0;i<14;i++){ const a=i/14*Math.PI*2, s=150+Math.random()*250;
+    bits.push({x:b.x,y:b.y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:.6,color}); }
+}
+
+// 폭탄은 판정을 작게 하고, 발에는 반응하지 않는다 (아래에서 올라오므로)
+function hitTest(x,y,extra,foot){
+  for(const b of balloons){
+    if(b.dead || (b.bomb && foot)) continue;
+    if(Math.hypot(b.x-x,b.y-y) < (b.bomb ? b.r*.85 : b.r+extra)) pop(b);
+  }
+}
+canvas.addEventListener('pointerdown', e=>{ if(state==='play') hitTest(e.clientX,e.clientY,10); });
+
+function update(dt, now){
+  if(state==='play'){
+    const max = people.length>1 ? 11 : 8;
+    if(now>spawnAt && balloons.length<max){ spawn(); spawnAt=now+(people.length>1?380:520); }
+    for(const b of balloons){ b.y-=b.vy*dt; b.x+=Math.sin(now/600+b.phase)*20*dt; }
+    for(const p of people) for(const i of POINTS){ const q=p.all[i]; if(q.ok) hitTest(q.x,q.y,Math.min(W,H)*.035,i>=31); }
+    balloons=balloons.filter(b=>!b.dead && b.y>-b.r*2);
+    if(now>=endsAt){ state='done'; endedAt=now; balloons=[]; [523,659,784,1046].forEach((f,i)=>beep(f,.25,'triangle',i*.18)); }
+  } else if(state==='done' && now-endedAt>3000){
+    // 두 손을 머리 위로 1초 들면 다시 시작
+    const up = people.some(p=>{const a=p.all; return a[15].ok&&a[16].ok&&a[15].y<a[0].y&&a[16].y<a[0].y;});
+    if(!up) handsUpSince=0; else if(!handsUpSince) handsUpSince=now; else if(now-handsUpSince>1000) newRound();
+  }
+  for(const s of bits){ s.x+=s.vx*dt; s.y+=s.vy*dt; s.vy+=500*dt; s.life-=dt; }
+  bits=bits.filter(s=>s.life>0);
+}
+
+function text(t,x,y,size,color='#fff'){
+  g.font=`900 ${size}px -apple-system,"Apple SD Gothic Neo",sans-serif`; g.textAlign='center'; g.textBaseline='middle';
+  g.lineWidth=size*.16; g.lineJoin='round'; g.strokeStyle='#14213d'; g.strokeText(t,x,y); g.fillStyle=color; g.fillText(t,x,y);
+}
+function circle(x,y,r,color){ g.fillStyle=color; g.beginPath(); g.arc(x,y,r,0,7); g.fill(); }
+
+function draw(now){
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.fillStyle='#14213d'; g.fillRect(0,0,W,H);
+  if(video.readyState>=2){ const r=videoRect(); g.save(); g.translate(r.x+r.w,r.y); g.scale(-1,1); g.drawImage(video,0,0,r.w,r.h); g.restore(); }
+  for(const b of balloons){
+    if(b.bomb){
+      circle(b.x,b.y,b.r,'#111'); g.lineWidth=5; g.strokeStyle='#ff3b30'; g.stroke();
+      g.strokeStyle='#d9a066'; g.beginPath(); g.moveTo(b.x,b.y-b.r); g.quadraticCurveTo(b.x+b.r*.2,b.y-b.r*1.5,b.x+b.r*.6,b.y-b.r*1.35); g.stroke();
+      circle(b.x+b.r*.6,b.y-b.r*1.35,b.r*(.14+.07*Math.sin(now/60)),'#ffca3a');
+      text('✖',b.x,b.y,b.r*.9,'#ff3b30');
+      continue;
+    }
+    g.strokeStyle='#fff'; g.lineWidth=2; g.beginPath(); g.moveTo(b.x,b.y+b.r*1.15); g.quadraticCurveTo(b.x+14,b.y+b.r*1.6,b.x,b.y+b.r*2); g.stroke();
+    g.fillStyle=b.color; g.beginPath(); g.ellipse(b.x,b.y,b.r,b.r*1.18,0,0,7); g.fill();
+    circle(b.x-b.r*.35,b.y-b.r*.45,b.r*.18,'rgba(255,255,255,.7)');
+    if(b.gold) text('★',b.x,b.y,b.r);
+  }
+  people.forEach((p,n)=>{ for(const i of POINTS){ const q=p.all[i]; if(q.ok && i!==0){ circle(q.x,q.y,Math.min(W,H)*.03,PLAYER[n]||'#fff'); } } });
+  for(const s of bits){ g.globalAlpha=Math.max(0,s.life/.6); circle(s.x,s.y,7,s.color); } g.globalAlpha=1;
+
+  const u=Math.min(W,H);
+  if(state==='play'){
+    if(now<boomUntil){ g.fillStyle='rgba(255,59,48,.3)'; g.fillRect(0,0,W,H); text('앗, 폭탄! -3',W/2,H*.4,u*.11,'#ffca3a'); }
+    text(`🎈 ${score}`, W*.14, u*.09, u*.09);
+    text(`⏰ ${Math.max(0,Math.ceil((endsAt-now)/1000))}`, W*.86, u*.09, u*.09);
+    if(!people.length) text('뒤로 가서 몸을 보여 주세요!', W/2, H*.5, u*.065, '#ffca3a');
+  } else if(state==='done'){
+    text('🎉 참 잘했어요! 🎉', W/2, H*.33, u*.11);
+    text(`풍선 ${score}개`, W/2, H*.5, u*.14, '#ffca3a');
+    if(now-endedAt>3000) text('두 손을 번쩍 들면 한 번 더!', W/2, H*.7, u*.065);
+  }
+}
+
+function loop(now){
+  const dt=Math.min(.05,(now-lastFrame)/1000); lastFrame=now;
+  if(state!=='idle'){ detect(now); update(dt,now); }
+  draw(now);
+  requestAnimationFrame(loop);
+}
+
+// 다른 앱에 갔다 오면 카메라를 다시 켠다
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && state!=='idle') startCamera().catch(()=>{}); });
+
+requestAnimationFrame(loop);
+load();
+</script>
+</body>
+</html>
