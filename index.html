@@ -23,7 +23,7 @@
 <canvas id="c"></canvas>
 <div id="panel">
   <h1>🎈 풍선팡!</h1>
-  <p>몸 전체가 보이게 뒤로 가서<br>손, 발, 머리로 풍선을 터뜨려요<br>💣 폭탄은 건드리면 안 돼요!</p>
+  <p>몸 전체가 보이게 뒤로 가서<br>손, 발, 머리로 풍선을 터뜨려요<br>⭐⭐⭐ 풍선은 10점!<br>💣 폭탄(-3점)과 가시 공(-1점)은 피해요!</p>
   <button id="start" disabled>준비 중…</button>
   <p id="msg"></p>
 </div>
@@ -45,7 +45,7 @@ let W=0, H=0, dpr=1;
 function resize(){ dpr=Math.min(devicePixelRatio||1,2); W=innerWidth; H=innerHeight; canvas.width=W*dpr; canvas.height=H*dpr; }
 addEventListener('resize', resize); resize();
 
-let landmarker=null, people=[], balloons=[], bits=[], score=0, endsAt=0, state='idle', spawnAt=0, lastVideoTime=-1, lastFrame=performance.now(), boomUntil=0, handsUpSince=0, endedAt=0;
+let landmarker=null, people=[], balloons=[], bits=[], score=0, endsAt=0, state='idle', spawnAt=0, lastVideoTime=-1, lastFrame=performance.now(), boomUntil=0, ouchUntil=0, wowUntil=0, handsUpSince=0, endedAt=0;
 let audio=null;
 
 function beep(freq, dur=.12, type='triangle', delay=0){
@@ -78,7 +78,7 @@ async function startCamera(){
 }
 
 function newRound(){
-  balloons=[]; bits=[]; score=0; boomUntil=0; handsUpSince=0; state='play';
+  balloons=[]; bits=[]; score=0; boomUntil=0; ouchUntil=0; wowUntil=0; handsUpSince=0; state='play';
   endsAt=performance.now()+ROUND*1000; spawnAt=0; panel.hidden=true;
   [523,659,784].forEach((f,i)=>beep(f,.15,'triangle',i*.12));
 }
@@ -109,15 +109,19 @@ function detect(now){
 }
 
 function spawn(){
-  const r=videoRect(), size=Math.max(46, Math.min(W,H)*.085), bomb=Math.random()<.18 && balloons.filter(b=>b.bomb).length<2, gold=!bomb && Math.random()<.12;
-  balloons.push({x:r.x+size+Math.random()*Math.max(1,r.w-size*2), y:H+size, r:size, gold, bomb,
+  const r=videoRect(), size=Math.max(46, Math.min(W,H)*.085), bomb=Math.random()<.18 && balloons.filter(b=>b.bomb).length<2, spike=!bomb && Math.random()<.14 && balloons.filter(b=>b.spike).length<2,
+    super3=!bomb && !spike && Math.random()<.06 && !balloons.some(b=>b.super3),
+    gold=!bomb && !spike && !super3 && Math.random()<.12;
+  balloons.push({x:r.x+size+Math.random()*Math.max(1,r.w-size*2), y:H+size, r:super3?size*1.15:size, gold, bomb, spike, super3,
     vy:H*(.14+Math.random()*.09), phase:Math.random()*7,
-    color: gold?'#ffd700':COLORS[Math.random()*COLORS.length|0]});
+    color: super3?'#9b5de5':gold?'#ffd700':COLORS[Math.random()*COLORS.length|0]});
 }
 
 function pop(b){
   b.dead=true;
   if(b.bomb){ score=Math.max(0,score-3); boomUntil=performance.now()+900; burst(b,'#ff7b00'); beep(90,.35,'sawtooth'); return; }
+  if(b.spike){ score=Math.max(0,score-1); ouchUntil=performance.now()+700; burst(b,'#adb5bd'); beep(160,.2,'square'); return; }
+  if(b.super3){ score+=10; wowUntil=performance.now()+900; burst(b,'#ffd700'); burst(b,'#fff'); [784,988,1175,1568].forEach((f,i)=>beep(f,.18,'triangle',i*.09)); return; }
   score+=b.gold?3:1; burst(b,b.color);
   beep(b.gold?880:300+Math.random()*300, b.gold?.3:.12);
 }
@@ -130,8 +134,8 @@ function burst(b,color){
 // 폭탄은 판정을 작게 하고, 발에는 반응하지 않는다 (아래에서 올라오므로)
 function hitTest(x,y,extra,foot){
   for(const b of balloons){
-    if(b.dead || (b.bomb && foot)) continue;
-    if(Math.hypot(b.x-x,b.y-y) < (b.bomb ? b.r*.85 : b.r+extra)) pop(b);
+    if(b.dead || ((b.bomb||b.spike) && foot)) continue;
+    if(Math.hypot(b.x-x,b.y-y) < ((b.bomb||b.spike) ? b.r*.85 : b.r+extra)) pop(b);
   }
 }
 canvas.addEventListener('pointerdown', e=>{ if(state==='play') hitTest(e.clientX,e.clientY,10); });
@@ -171,10 +175,20 @@ function draw(now){
       text('✖',b.x,b.y,b.r*.9,'#ff3b30');
       continue;
     }
+    if(b.spike){
+      g.fillStyle='#ced4da'; g.strokeStyle='#343a40'; g.lineWidth=4; g.lineJoin='round';
+      g.beginPath();
+      for(let i=0;i<24;i++){ const a=i/24*Math.PI*2+now/900, d=b.r*(i%2?.68:1.15); g.lineTo(b.x+Math.cos(a)*d,b.y+Math.sin(a)*d); }
+      g.closePath(); g.fill(); g.stroke();
+      circle(b.x,b.y,b.r*.45,'#6c757d');
+      continue;
+    }
     g.strokeStyle='#fff'; g.lineWidth=2; g.beginPath(); g.moveTo(b.x,b.y+b.r*1.15); g.quadraticCurveTo(b.x+14,b.y+b.r*1.6,b.x,b.y+b.r*2); g.stroke();
     g.fillStyle=b.color; g.beginPath(); g.ellipse(b.x,b.y,b.r,b.r*1.18,0,0,7); g.fill();
     circle(b.x-b.r*.35,b.y-b.r*.45,b.r*.18,'rgba(255,255,255,.7)');
     if(b.gold) text('★',b.x,b.y,b.r);
+    if(b.super3){ g.strokeStyle='#ffd700'; g.lineWidth=6; g.beginPath(); g.ellipse(b.x,b.y,b.r,b.r*1.18,0,0,7); g.stroke();
+      text('★',b.x,b.y-b.r*.38,b.r*.8,'#ffd700'); text('★',b.x-b.r*.45,b.y+b.r*.3,b.r*.8,'#ffd700'); text('★',b.x+b.r*.45,b.y+b.r*.3,b.r*.8,'#ffd700'); }
   }
   people.forEach((p,n)=>{ for(const i of POINTS){ const q=p.all[i]; if(q.ok && i!==0){ circle(q.x,q.y,Math.min(W,H)*.03,PLAYER[n]||'#fff'); } } });
   for(const s of bits){ g.globalAlpha=Math.max(0,s.life/.6); circle(s.x,s.y,7,s.color); } g.globalAlpha=1;
@@ -182,6 +196,8 @@ function draw(now){
   const u=Math.min(W,H);
   if(state==='play'){
     if(now<boomUntil){ g.fillStyle='rgba(255,59,48,.3)'; g.fillRect(0,0,W,H); text('앗, 폭탄! -3',W/2,H*.4,u*.11,'#ffca3a'); }
+    if(now<ouchUntil) text('따끔! -1',W/2,H*.52,u*.08,'#ced4da');
+    if(now<wowUntil) text('우와! +10',W/2,H*.28,u*.12,'#ffd700');
     text(`🎈 ${score}`, W*.14, u*.09, u*.09);
     text(`⏰ ${Math.max(0,Math.ceil((endsAt-now)/1000))}`, W*.86, u*.09, u*.09);
     if(!people.length) text('뒤로 가서 몸을 보여 주세요!', W/2, H*.5, u*.065, '#ffca3a');
